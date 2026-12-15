@@ -1059,6 +1059,16 @@ def enhance_body(html_body: str, endmark: bool = True) -> str:
     return main + tail
 
 
+def lint_svg(html_body: str, log=print):
+    """SVG 图表里的白色小字、居中/右对齐文字在部分阅读器里会发虚，出图时提醒。"""
+    blocks = re.findall(r"<svg\b.*?</svg>", html_body, flags=re.S)
+    anchored = sum(len(re.findall(r'text-anchor="(?:middle|end)"', b)) for b in blocks)
+    white = sum(len(re.findall(r'<text\b[^>]*fill="(?:#fff(?:fff)?|white)"', b, flags=re.I)) for b in blocks)
+    if anchored or white:
+        log(f"[提醒] SVG 图表里有 {anchored} 处居中/右对齐文字、{white} 处白色文字，部分阅读器里会发虚。"
+            f"建议把数值写在色块外、用深色字，并手动算 x 坐标左对齐。")
+
+
 def build_qr_uri(qr_data=None, qr_image=None):
     if qr_image and os.path.isfile(qr_image):
         return file_to_data_uri(qr_image)
@@ -1095,6 +1105,7 @@ def md_to_html(md_text, title=None, subtitle="一口气搞懂", meta_line=None, 
         body_md, extensions=["tables", "fenced_code", "nl2br", "md_in_html"], output_format="html5"
     )
     html_body = enhance_body(html_body)
+    lint_svg(html_body, log)
 
     css = (CSS_TEMPLATE.replace("__HEADER__", css_str(header)).replace("__SERIF__", SERIF)
            .replace("__SANS__", SANS).replace("__LATIN__", LATIN))
