@@ -1,775 +1,1157 @@
 #!/usr/bin/env python3
 """
-Snake Digest 科普长文 Markdown → PDF 转换脚本 (WeasyPrint版)
-用法: python md_to_pdf.py input.md output.pdf [--title "文章标题"] [--subtitle "一口气搞懂XXX"]
+Snake Digest：Markdown → 杂志风 PDF（WeasyPrint）
 
-依赖: pip install weasyprint markdown --break-system-packages
+用法:
+  python md_to_pdf.py 文章.md 输出.pdf [选项]
+
+常用选项:
+  --title "前半句，|后半句"   封面标题，| 处手动换行（不传则取文中第一个 # 标题）
+  --subtitle "一口气搞懂XXX"  封面副标题
+  --meta "领域：…｜类型：…｜日期：…"  元信息（不传则取 # 标题下紧挨着的引用块）
+  --cover-image 封面图        满版封面背景（建议 2:3 竖图）
+  --cover-layout auto|top|bottom   标题放画面上方还是下方，auto 按画面自动选
+  --cover-tone auto|light|dark     浅色遮罩配深色字，或深色遮罩配白字
+  --qr-image 二维码图片       封面右下角 + 文末版权页
+  --no-trim                   不自动裁掉图片四周的浅色纸边
+  --no-compress               不压缩图片（默认长边≤2000px，JPG q88）
+  --no-update-check           不检查 GitHub 上是否有新版本
+
+依赖: pip install weasyprint markdown pillow --break-system-packages
 """
 
-import sys
+from __future__ import annotations
+
+import argparse
+import base64
+import html as htmllib
+import io
 import os
 import re
-import argparse
-import markdown
+import sys
+from pathlib import Path
 
-# ── CSS 样式 —— 杂志风格 + 可视化元素 ──
+SKILL_DIR = Path(__file__).resolve().parent.parent
+REMOTE_VERSION_URL = (
+    "https://raw.githubusercontent.com/XxSnake/snake-skills/main/claude/snake-digest/VERSION"
+)
+
+
+def _read_version() -> str:
+    try:
+        return (SKILL_DIR / "VERSION").read_text(encoding="utf-8").strip()
+    except OSError:
+        return "unknown"
+
+
+__version__ = _read_version()
+
+BRAND = "@潇潇蛇"
+SERIES = "Snake Digest"
+SERIES_TAG = "一口气搞懂一件事"
+QR_HINT = "微信扫码添加好友"
+
+SERIF = '"Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", "STSong", "SimSun", serif'
+SANS = '"Noto Sans CJK SC", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif'
+LATIN = '"TeX Gyre Pagella", "Palatino Linotype", "Palatino", "Noto Serif CJK SC", serif'
+
+SOURCES_TITLES = ("资料来源", "参考资料", "参考来源", "资料来源与延伸阅读", "延伸阅读", "信息来源")
+
+# ── 样式 ─────────────────────────────────────────────────────────────
+# 色板：纸 #faf6ee ｜ 墨 #2b241e ｜ 次墨 #4a3d30 ｜ 灰褐 #8c7b64 ｜ 线 #dccfb4 ｜ 浅底 #f2ebdc ｜ 朱批 #a5382a
+# 朱批红只用在“批注”性质的地方：章节序号、加粗下划线、【划重点】、文末句号块。
 CSS_TEMPLATE = r"""
 @page {
     size: A4;
-    margin: 28mm 24mm 22mm 24mm;
+    /* 版心宽 155.2mm = 40 个 11pt 汉字，纯中文行左右都能对齐 */
+    margin: 24mm 27.4mm 22mm 27.4mm;
     background: #faf6ee;
-
-    @top-center {
-        content: "HEADER_TEXT";
-        font-family: "Droid Sans Fallback", "Georgia", serif;
-        font-size: 7.5pt;
-        color: #b8a88a;
-        letter-spacing: 1.5pt;
-        border-bottom: 0.3pt solid #d6c9a8;
-        padding-bottom: 3mm;
+    @top-left {
+        content: "Snake Digest";
+        font-family: __LATIN__;
+        font-style: italic;
+        font-size: 8.5pt;
+        color: #a8977b;
+        vertical-align: bottom;
+        padding-bottom: 5mm;
     }
-
-    @bottom-right {
-        content: counter(page);
-        font-family: "Droid Sans Fallback", "Georgia", serif;
-        font-size: 8pt;
-        color: #b8a88a;
+    @top-right {
+        content: "__HEADER__";
+        font-family: __SANS__;
+        font-size: 7pt;
+        color: #a8977b;
+        letter-spacing: 0.5pt;
+        vertical-align: bottom;
+        padding-bottom: 5.4mm;
     }
-
     @bottom-left {
         content: "@潇潇蛇";
-        font-family: "Droid Sans Fallback", "Georgia", serif;
+        font-family: __SANS__;
         font-size: 7pt;
-        color: #c4b494;
-        letter-spacing: 2pt;
+        color: #b3a386;
+        letter-spacing: 1pt;
+        vertical-align: top;
+        padding-top: 6.5mm;
+    }
+    @bottom-right {
+        content: counter(page);
+        font-family: __LATIN__;
+        font-size: 8.5pt;
+        color: #8c7b64;
+        vertical-align: top;
+        padding-top: 6mm;
     }
 }
 
 @page :first {
     margin: 0;
-    @top-center { content: none; }
-    @bottom-right { content: none; }
+    @top-left { content: none; }
+    @top-right { content: none; }
     @bottom-left { content: none; }
+    @bottom-right { content: none; }
 }
 
+html, body { margin: 0; padding: 0; }
 body {
-    font-family: "Droid Sans Fallback", "Georgia", "Songti SC", serif;
-    font-size: 10.5pt;
-    line-height: 1.9;
-    color: #3a3228;
+    font-family: __SERIF__;
+    font-size: 11pt;
+    line-height: 1.88;
+    color: #2b241e;
     text-align: justify;
-    background: #faf6ee;
-    margin: 0;
+    counter-reset: fig;
+    /* 不要给 html/body 设背景：WeasyPrint 会把它铺满整页，盖住封面的页面背景图。纸色由 @page 负责。 */
 }
 
 /* ══════ 封面 ══════ */
 .cover {
-    page-break-after: always;
     position: relative;
-    width: 210mm;
-    height: 297mm; /* full A4 — 满版出血 */
-    background: #faf6ee;
-    overflow: hidden;
+    height: 296mm;
+    margin: 0;
+    page-break-after: always;
+    break-after: page;
+    text-align: left;
 }
-/* 有封面图时：全铺背景 */
-.cover.has-image {
-    background-size: cover;
-    background-position: center;
-    background-repeat: no-repeat;
-}
-/* 底部渐变遮罩：从透明到深色 */
-.cover .overlay {
-    position: absolute;
-    bottom: 0;
-    left: 0;
-    right: 0;
-    padding: 24mm 24mm 22mm 24mm;
-    background: linear-gradient(to bottom, rgba(40,32,24,0), rgba(40,32,24,0.75) 35%, rgba(40,32,24,0.88));
-    text-align: center;
-}
-/* 无封面图时居中布局 */
-.cover.no-image {
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-    align-items: center;
-    text-align: center;
-}
-.cover.no-image .overlay {
-    position: static;
-    background: none;
-    padding: 0;
-}
-/* 封面标题 - 有图时白色 */
-.cover.has-image h1 {
-    font-size: 28pt;
-    color: #ffffff;
-    margin-bottom: 4mm;
-    font-weight: 700;
-    letter-spacing: 2pt;
-    border: none;
-    page-break-before: avoid;
-    line-height: 1.3;
-    text-shadow: 0 1pt 3pt rgba(0,0,0,0.4);
-}
-.cover.has-image .subtitle {
-    font-size: 12pt;
-    color: rgba(255,255,255,0.85);
-    margin-bottom: 6mm;
-    font-style: italic;
-    letter-spacing: 0.5pt;
-}
-.cover.has-image .brand {
-    font-size: 12pt;
-    color: rgba(255,255,255,0.9);
-    letter-spacing: 3pt;
-    margin-top: 5mm;
-}
-.cover.has-image .cover-qr img {
-    border: 1.5pt solid rgba(255,255,255,0.5);
-    border-radius: 2pt;
-}
-.cover.has-image .cover-qr .qr-hint {
-    color: rgba(255,255,255,0.7);
-}
-/* 无封面图时保留原色 */
-.cover.no-image h1 {
-    font-size: 30pt;
-    color: #3a3228;
-    margin-bottom: 5mm;
-    font-weight: 700;
-    letter-spacing: 2pt;
-    border: none;
-    page-break-before: avoid;
-    line-height: 1.3;
-}
-.cover.no-image .subtitle {
-    font-size: 12pt;
-    color: #8a7d6b;
-    margin-bottom: 12mm;
-    font-style: italic;
-    letter-spacing: 0.5pt;
-}
-.cover.no-image .top-rule {
-    width: 30%;
-    margin: 0 auto 12mm auto;
-    border: none;
-    border-top: 0.8pt solid #8a7d6b;
-}
-.cover.no-image .divider-ornament {
-    font-size: 14pt;
-    color: #c4b494;
-    margin: 8mm 0;
-    letter-spacing: 6pt;
-}
-.cover.no-image .brand {
-    font-size: 13pt;
-    color: #8a7d6b;
-    letter-spacing: 3pt;
-    margin-top: 15mm;
-}
-.cover-qr {
-    margin-top: 5mm;
-    text-align: center;
-}
-.cover-qr img {
-    width: 24mm;
-    height: 24mm;
-    border-radius: 2pt;
-}
-.cover-qr .qr-hint {
+.cover .series {
     display: block;
-    font-size: 7.5pt;
-    color: #b8a88a;
-    margin-top: 1.5mm;
-}
-
-/* ══════ 一级标题 ══════ */
-h1 {
-    font-size: 18pt;
-    color: #3a3228;
-    margin-top: 14mm;
-    margin-bottom: 8mm;
-    padding-bottom: 4mm;
-    border-bottom: 0.8pt solid #c4b494;
-    page-break-before: always;
-    font-weight: 700;
-    letter-spacing: 1pt;
-}
-
-/* ══════ 二级标题 ══════ */
-h2 {
+    font-family: __LATIN__;
+    font-style: italic;
     font-size: 13pt;
-    color: #5c4e3c;
-    margin-top: 10mm;
-    margin-bottom: 5mm;
-    font-weight: 700;
-    padding-left: 4mm;
-    border-left: 3pt solid #c4b494;
+    letter-spacing: 0.3pt;
+    margin-bottom: 7mm;
+}
+.cover-block { position: absolute; left: 22mm; right: 22mm; }
+.layout-top .cover-block { top: 26mm; }
+.layout-bottom .cover-block { bottom: 26mm; right: 52mm; }
+.cover-title {
+    font-family: __SERIF__;
+    font-size: 31pt;
+    font-weight: 900;
+    line-height: 1.3;
+    letter-spacing: 0.8pt;
+    margin: 0 0 5mm 0;
+    padding: 0;
+    border: none;
+    text-align: left;
+    page-break-before: avoid;
+    break-before: avoid;
+}
+.cover-sub {
+    font-family: __SANS__;
+    font-weight: 300;
+    font-size: 12.5pt;
+    letter-spacing: 0.8pt;
+    line-height: 1.6;
+}
+.cover-rule { width: 14mm; border-top: 1.2pt solid; margin: 7mm 0 4.5mm 0; }
+.cover-meta {
+    font-family: __SANS__;
+    font-size: 8.4pt;
+    letter-spacing: 0.4pt;
+    line-height: 1.7;
+}
+.cover-brand {
+    font-family: __SANS__;
+    font-size: 9.5pt;
+    letter-spacing: 1.5pt;
+    margin-top: 1.6mm;
+}
+.tone-light .series, .tone-light .cover-meta { color: #6b5a45; }
+.tone-light .cover-title { color: #241c15; }
+.tone-light .cover-sub { color: #4b3d2f; }
+.tone-light .cover-rule { border-color: #a5382a; }
+.tone-light .cover-brand { color: #4b3d2f; }
+.tone-dark .series { color: rgba(255,255,255,0.78); }
+.tone-dark .cover-title { color: #ffffff; }
+.tone-dark .cover-sub { color: rgba(255,255,255,0.88); }
+.tone-dark .cover-rule { border-color: rgba(255,255,255,0.55); }
+.tone-dark .cover-meta { color: rgba(255,255,255,0.72); }
+.tone-dark .cover-brand { color: rgba(255,255,255,0.88); }
+
+.cover-qr {
+    position: absolute;
+    right: 14mm;
+    bottom: 14mm;
+    background: rgba(250,246,238,0.94);
+    padding: 2.2mm 2.2mm 1.5mm 2.2mm;
+    border-radius: 1.5pt;
+    text-align: center;
+}
+.cover-qr img { display: block; width: 19mm; height: 19mm; }
+.cover-qr span {
+    display: block;
+    margin-top: 1.2mm;
+    font-family: __SANS__;
+    font-size: 5.8pt;
+    color: #6b5a45;
+    letter-spacing: 0.3pt;
 }
 
-/* ══════ 三级标题 ══════ */
+/* 无图封面：纯排版 */
+.no-image .ni-top {
+    position: absolute;
+    top: 26mm; left: 26mm; right: 26mm;
+    padding-bottom: 3mm;
+    border-bottom: 0.6pt solid #d6c8aa;
+}
+.no-image .ni-top .series { display: inline; margin: 0; color: #6b5a45; }
+.no-image .ni-top .tag {
+    float: right;
+    font-family: __SANS__;
+    font-size: 8pt;
+    color: #8c7b64;
+    letter-spacing: 1pt;
+    padding-top: 1.6mm;
+}
+.no-image .cover-block { top: 88mm; left: 26mm; right: 30mm; }
+.no-image .cover-title { font-size: 34pt; color: #241c15; }
+.no-image .cover-sub { color: #5a4c3c; }
+.no-image .cover-rule { border-color: #a5382a; }
+.no-image .cover-meta { color: #8c7b64; }
+.no-image .ni-foot {
+    position: absolute;
+    left: 26mm; bottom: 26mm;
+    font-family: __SANS__;
+    font-size: 9.5pt;
+    letter-spacing: 1.5pt;
+    color: #4b3d2f;
+}
+.no-image .cover-qr { right: 26mm; bottom: 22mm; background: none; padding: 0; }
+
+/* ══════ 标题 ══════ */
+h1:not(.cover-title) {
+    font-size: 19pt;
+    font-weight: 900;
+    color: #241c15;
+    margin: 0 0 8mm 0;
+    page-break-before: always;
+    break-after: avoid;
+    line-height: 1.4;
+}
+h2 {
+    font-size: 15pt;
+    font-weight: 700;
+    color: #241c15;
+    margin: 12mm 0 4.5mm 0;
+    line-height: 1.5;
+    letter-spacing: 0.3pt;
+    text-align: left;
+    break-after: avoid;
+    page-break-after: avoid;
+}
+h2 .sec-no { color: #a5382a; font-weight: 600; margin-right: 3mm; }
+.lede + h2 { margin-top: 10mm; }
 h3 {
-    font-size: 11pt;
-    color: #6b5d4a;
-    margin-top: 7mm;
-    margin-bottom: 3mm;
+    font-size: 12pt;
     font-weight: 700;
+    color: #4a3d30;
+    margin: 7.5mm 0 2.5mm 0;
+    text-align: left;
+    break-after: avoid;
+    page-break-after: avoid;
 }
-
 h4 {
-    font-size: 10.5pt;
-    color: #7a6c58;
-    margin-top: 5mm;
-    margin-bottom: 2mm;
+    font-size: 11pt;
     font-weight: 700;
-    font-style: italic;
+    color: #5a4c3c;
+    margin: 5mm 0 2mm 0;
+    break-after: avoid;
+    page-break-after: avoid;
 }
 
-/* ══════ 段落 ══════ */
-p {
-    margin-top: 1.8mm;
-    margin-bottom: 1.8mm;
-    orphans: 3;
-    widows: 3;
+/* ══════ 正文 ══════ */
+p { margin: 0 0 2.8mm 0; orphans: 2; widows: 2; }
+.lede {
+    font-size: 12.94pt; /* 34 字一行，正好排满版心 */
+    line-height: 1.82;
+    color: #241c15;
+    margin: 2mm 0 6mm 0;
+}
+strong, b { font-weight: 700; color: #1f1913; }
+p strong, li strong, p b, li b {
+    border-bottom: 0.8pt solid rgba(165,56,42,0.62);
+    padding-bottom: 0.2pt;
+}
+em { font-style: normal; color: #5a4c3c; }
+.endmark {
+    display: inline-block;
+    width: 2.1mm;
+    height: 2.1mm;
+    margin-left: 1.6mm;
+    background: #a5382a;
 }
 
-/* ══════ 引用块 ══════ */
 blockquote {
-    margin: 6mm 8mm;
-    padding: 5mm 5mm 5mm 12mm;
-    background: #f3ede0;
-    border-left: 2.5pt solid #8a7d6b;
-    color: #5c4e3c;
-    font-size: 10pt;
-    font-style: italic;
+    margin: 5mm 0;
+    padding: 0.5mm 0 0.5mm 6mm;
+    border-left: 1.4pt solid #cbb994;
+    color: #5a4c3c;
+    font-size: 10.3pt;
+    line-height: 1.8;
 }
-blockquote p {
-    margin: 1mm 0;
-    font-style: italic;
-}
+blockquote p { margin: 1.2mm 0; }
 
-/* ══════ 粗体 ══════ */
-strong, b {
-    font-weight: 700;
-    color: #2e2720;
-}
-
-/* ══════ 行内代码 ══════ */
 code {
-    font-family: "Courier New", Courier, monospace;
+    font-family: "DejaVu Sans Mono", "Courier New", monospace;
     background: #f0e8d8;
     color: #6b4c2a;
-    padding: 0.5mm 2mm;
-    border-radius: 2pt;
-    font-size: 9.5pt;
+    padding: 0.3mm 1.4mm;
+    border-radius: 1.5pt;
+    font-size: 9pt;
 }
 
-/* ══════ 表格 ══════ */
 table {
     width: 100%;
     border-collapse: collapse;
-    margin: 5mm 0;
-    font-size: 9.5pt;
+    margin: 6mm 0;
+    font-size: 9.6pt;
+    line-height: 1.6;
+    border-top: 1.1pt solid #3e3328;
+    border-bottom: 1.1pt solid #3e3328;
+    page-break-inside: avoid;
+    text-align: left;
 }
 thead th {
-    background: #5c4e3c;
-    color: #faf6ee;
-    padding: 3mm;
-    text-align: left;
+    font-family: __SANS__;
+    font-size: 8.6pt;
     font-weight: 700;
-    letter-spacing: 0.5pt;
+    color: #3e3328;
+    text-align: left;
+    padding: 2.4mm 3mm 2mm 3mm;
+    border-bottom: 0.6pt solid #3e3328;
+    letter-spacing: 0.4pt;
 }
 tbody td {
-    padding: 2.5mm 3mm;
-    border-bottom: 0.4pt solid #d6c9a8;
-    color: #3a3228;
+    padding: 2.2mm 3mm;
+    border-bottom: 0.4pt solid #e3d8c1;
+    vertical-align: top;
+    color: #2b241e;
 }
-tbody tr:nth-child(even) {
-    background: #f3ede0;
-}
+tbody tr:last-child td { border-bottom: none; }
 
-/* ══════ 分隔线 ══════ */
-hr {
-    border: none;
-    text-align: center;
-    margin: 6mm 0;
-}
-hr::after {
-    content: "\00B7  \00B7  \00B7";
-    color: #c4b494;
-    font-size: 12pt;
-    letter-spacing: 4pt;
-}
+hr { border: none; margin: 7mm 0; text-align: center; }
+hr::after { content: "·  ·  ·"; color: #b9a67f; font-size: 12pt; letter-spacing: 5pt; }
 
-/* ══════ 列表 ══════ */
-ul, ol {
-    margin: 2mm 0;
-    padding-left: 8mm;
-}
-li {
-    margin-bottom: 1.2mm;
-}
+ul, ol { margin: 2mm 0 3mm 0; padding-left: 7mm; }
+li { margin-bottom: 1.4mm; }
+li::marker { color: #a8977b; }
 
-/* ══════ 链接 ══════ */
-a {
-    color: #6b4c2a;
-    text-decoration: none;
-    border-bottom: 0.3pt dotted #b8a88a;
-}
+a { color: #6b4a2a; text-decoration: none; border-bottom: 0.4pt dotted #b8a88a; }
 
+/* ╔═══════════════════ 可视化组件 ═══════════════════╗ */
 
-/* ╔═══════════════════════════════════════════╗
-   ║         可视化组件样式                      ║
-   ╚═══════════════════════════════════════════╝ */
-
-/* ── 划重点框：一句话总结核心概念 ── */
+/* 划重点 */
 .key-point {
-    margin: 6mm 0;
-    padding: 5mm 6mm;
-    background: #f3ede0;
-    border: 1pt solid #d6c9a8;
-    border-radius: 3pt;
-    text-align: center;
+    margin: 7mm 0;
+    padding: 4.2mm 1mm 4.6mm 1mm;
+    border-top: 0.7pt solid #3e3328;
+    border-bottom: 0.7pt solid #3e3328;
+    text-align: left;
     page-break-inside: avoid;
 }
 .key-point .label {
-    font-size: 7.5pt;
-    color: #b8a88a;
-    letter-spacing: 3pt;
-    text-transform: uppercase;
-    margin-bottom: 2mm;
     display: block;
-}
-.key-point .content {
-    font-size: 11.5pt;
-    color: #3a3228;
+    margin: 0 0 1.4mm -0.5em; /* 抵消“【”左侧留白，让标签和正文左对齐 */
+    font-family: __SANS__;
+    font-size: 8.5pt;
     font-weight: 700;
-    line-height: 1.6;
+    color: #a5382a;
+    letter-spacing: 0.4pt;
+}
+.key-point .label::before { content: "【"; }
+.key-point .label::after { content: "】"; }
+.key-point .content {
+    font-size: 12pt;
+    font-weight: 700;
+    color: #241c15;
+    line-height: 1.72;
 }
 
-/* ── 大数字：关键统计数据突出展示 ── */
-.big-number {
-    margin: 6mm auto;
-    text-align: center;
-    page-break-inside: avoid;
-}
+/* 大数字 */
+.big-number { margin: 8mm auto 7mm auto; text-align: center; page-break-inside: avoid; }
 .big-number .number {
-    font-size: 32pt;
-    font-weight: 700;
-    color: #5c4e3c;
-    line-height: 1.1;
     display: block;
+    font-family: __LATIN__;
+    font-size: 38pt;
+    font-weight: 700;
+    color: #241c15;
+    line-height: 1.05;
 }
 .big-number .unit {
-    font-size: 14pt;
-    color: #8a7d6b;
+    font-family: __SERIF__;
+    font-size: 15pt;
     font-weight: 400;
+    color: #8c7b64;
+    margin-left: 0.6mm;
 }
 .big-number .desc {
-    font-size: 9pt;
-    color: #8a7d6b;
-    margin-top: 1.5mm;
     display: block;
+    margin-top: 2.6mm;
+    font-family: __SANS__;
+    font-size: 8.5pt;
+    color: #8c7b64;
+    letter-spacing: 0.5pt;
 }
 
-/* ── 数字卡片行：并排展示多个关键数字 ── */
+/* 数字卡片行 */
 .number-row {
     display: flex;
-    justify-content: space-around;
-    margin: 6mm 0;
+    margin: 7mm 0;
+    border-top: 0.6pt solid #d6c8aa;
+    border-bottom: 0.6pt solid #d6c8aa;
     page-break-inside: avoid;
 }
 .number-row .number-card {
-    text-align: center;
     flex: 1;
-    padding: 4mm 3mm;
-    border-right: 0.5pt solid #d6c9a8;
+    text-align: center;
+    padding: 4.6mm 2mm 4.2mm 2mm;
+    border-right: 0.5pt solid #e4dac5;
 }
-.number-row .number-card:last-child {
-    border-right: none;
-}
+.number-row .number-card:last-child { border-right: none; }
 .number-row .val {
+    display: block;
+    font-family: __LATIN__;
     font-size: 22pt;
     font-weight: 700;
-    color: #5c4e3c;
-    display: block;
-    line-height: 1.2;
+    color: #241c15;
+    line-height: 1.15;
 }
 .number-row .lbl {
-    font-size: 8.5pt;
-    color: #8a7d6b;
     display: block;
-    margin-top: 1mm;
+    margin-top: 1.5mm;
+    font-family: __SANS__;
+    font-size: 8pt;
+    color: #8c7b64;
+    line-height: 1.45;
 }
 
-/* ── 类比框：左边日常场景，右边专业概念 ── */
+/* 类比框 */
 .analogy-box {
-    margin: 6mm 0;
     display: flex;
-    gap: 0;
-    border: 1pt solid #d6c9a8;
-    border-radius: 3pt;
+    margin: 7mm 0;
+    border-radius: 2pt;
     overflow: hidden;
     page-break-inside: avoid;
 }
-.analogy-box .daily {
-    flex: 1;
-    padding: 4mm 5mm;
-    background: #f7f2e8;
-}
-.analogy-box .pro {
-    flex: 1;
-    padding: 4mm 5mm;
-    background: #ede7d8;
-}
-.analogy-box .side-label {
-    font-size: 7.5pt;
-    color: #b8a88a;
-    letter-spacing: 2pt;
-    text-transform: uppercase;
-    margin-bottom: 2mm;
-    display: block;
-    text-align: center;
-}
-.analogy-box .side-content {
-    font-size: 9.5pt;
-    color: #3a3228;
-    line-height: 1.65;
-    text-align: left;
-}
+.analogy-box .daily, .analogy-box .pro { flex: 1; padding: 4.6mm 5mm; }
+.analogy-box .daily { background: #f2ebdc; }
+.analogy-box .pro { background: #e9dfca; }
 .analogy-box .arrow {
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 0 2mm;
-    font-size: 16pt;
-    color: #c4b494;
-    background: #f0eadb;
+    width: 7mm;
+    background: #eee5d3;
+    color: #a8977b;
+    font-size: 12pt;
+}
+.analogy-box .side-label {
+    display: block;
+    margin-bottom: 2mm;
+    font-family: __SANS__;
+    font-size: 7.8pt;
+    font-weight: 700;
+    color: #8c7b64;
+    letter-spacing: 0.8pt;
+}
+.analogy-box .side-content {
+    font-size: 9.8pt;
+    line-height: 1.72;
+    color: #2b241e;
+    text-align: left;
 }
 
-/* ── 对比卡片：A vs B ── */
-.vs-box {
-    margin: 6mm 0;
-    display: flex;
-    gap: 0;
-    page-break-inside: avoid;
-}
+/* 对比卡片 */
+.vs-box { display: flex; margin: 7mm 0; page-break-inside: avoid; }
 .vs-box .vs-card {
     flex: 1;
-    padding: 4mm 5mm;
-    border: 1pt solid #d6c9a8;
+    padding: 4.6mm 5mm 5mm 5mm;
+    background: #f2ebdc;
+    border-radius: 2pt;
 }
-.vs-box .vs-card:first-child {
-    border-radius: 3pt 0 0 3pt;
-    background: #f7f2e8;
-    border-right: none;
-}
-.vs-box .vs-card:last-child {
-    border-radius: 0 3pt 3pt 0;
-    background: #ede7d8;
-}
+.vs-box .vs-card:first-child { margin-right: 2.4mm; }
 .vs-box .vs-title {
-    font-size: 11pt;
-    font-weight: 700;
-    color: #5c4e3c;
-    text-align: center;
-    margin-bottom: 3mm;
-    padding-bottom: 2mm;
-    border-bottom: 0.5pt solid #d6c9a8;
     display: block;
+    font-size: 11.5pt;
+    font-weight: 700;
+    color: #241c15;
+    padding-bottom: 2.2mm;
+    margin-bottom: 2.6mm;
+    border-bottom: 0.6pt solid #cdbd99;
 }
-.vs-box .vs-content {
-    font-size: 9.5pt;
-    color: #3a3228;
-    line-height: 1.65;
-}
+.vs-box .vs-content { font-size: 9.8pt; line-height: 1.72; color: #2b241e; text-align: left; }
 
-/* ── 时间线 ── */
+/* 时间线 */
 .timeline {
-    margin: 6mm 0 6mm 6mm;
-    padding-left: 8mm;
-    border-left: 2pt solid #d6c9a8;
+    margin: 7mm 0 7mm 2mm;
+    padding-left: 7mm;
+    border-left: 0.8pt solid #cdbd99;
     page-break-inside: avoid;
 }
-.timeline .event {
-    position: relative;
-    margin-bottom: 4mm;
-    padding-left: 4mm;
-}
+.timeline .event { position: relative; margin-bottom: 4.2mm; }
+.timeline .event:last-child { margin-bottom: 0; }
 .timeline .event::before {
     content: "";
     position: absolute;
-    left: -10.5mm;
-    top: 2mm;
-    width: 3mm;
-    height: 3mm;
-    background: #8a7d6b;
+    left: -8.75mm;
+    top: 1.5mm;
+    width: 2.6mm;
+    height: 2.6mm;
     border-radius: 50%;
+    background: #faf6ee;
+    border: 0.9pt solid #8c7b64;
 }
 .timeline .event .year {
-    font-size: 9pt;
+    display: block;
+    font-family: __LATIN__;
+    font-size: 10.5pt;
     font-weight: 700;
-    color: #8a7d6b;
-    display: block;
-}
-.timeline .event .what {
-    font-size: 10pt;
-    color: #3a3228;
-    display: block;
+    color: #4a3d30;
     line-height: 1.5;
 }
+.timeline .event .what { display: block; font-size: 10pt; line-height: 1.65; color: #2b241e; }
 
-/* ── 流程图（横排步骤条） ── */
-.flow-steps {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    margin: 6mm 0;
-    page-break-inside: avoid;
-}
+/* 流程步骤条 */
+.flow-steps { display: flex; align-items: stretch; margin: 7mm 0; page-break-inside: avoid; }
 .flow-steps .step {
-    text-align: center;
     flex: 1;
-    padding: 3mm 2mm;
-    background: #f3ede0;
-    border: 1pt solid #d6c9a8;
-    border-radius: 3pt;
+    text-align: center;
+    padding: 3.6mm 2mm;
+    background: #f2ebdc;
+    border-radius: 2pt;
     font-size: 9pt;
-    color: #3a3228;
-    line-height: 1.4;
+    line-height: 1.5;
+    color: #2b241e;
 }
 .flow-steps .step .step-num {
-    font-size: 14pt;
-    font-weight: 700;
-    color: #5c4e3c;
     display: block;
-    margin-bottom: 1mm;
+    margin-bottom: 1.2mm;
+    font-size: 13pt;
+    font-weight: 600;
+    color: #8c7b64;
 }
 .flow-steps .flow-arrow {
-    padding: 0 2mm;
-    font-size: 14pt;
-    color: #c4b494;
+    display: flex;
+    align-items: center;
+    padding: 0 1.6mm;
+    color: #b9a67f;
+    font-size: 11pt;
 }
 
-/* ── 知识卡片：小贴士/背景知识 ── */
+/* 知识卡片 */
 .info-card {
-    margin: 5mm 0;
-    padding: 4mm 5mm 4mm 5mm;
-    background: #f7f2e8;
-    border: 0.5pt solid #d6c9a8;
-    border-radius: 3pt;
-    font-size: 9.5pt;
-    color: #5c4e3c;
-    line-height: 1.65;
+    margin: 6mm 0;
+    padding: 4mm 5mm;
+    background: #f2ebdc;
+    border-radius: 2pt;
+    font-size: 9.6pt;
+    line-height: 1.75;
+    color: #4a3d30;
+    text-align: left;
     page-break-inside: avoid;
 }
 .info-card .info-label {
-    font-size: 7.5pt;
-    color: #b8a88a;
-    letter-spacing: 2pt;
-    text-transform: uppercase;
-    margin-bottom: 2mm;
     display: block;
+    margin-bottom: 1.6mm;
+    font-family: __SANS__;
+    font-size: 7.8pt;
+    font-weight: 700;
+    color: #8c7b64;
+    letter-spacing: 0.8pt;
 }
 
-/* ── SVG容器：自定义图表/图形 ── */
-.diagram {
-    margin: 6mm auto;
-    text-align: center;
-    page-break-inside: avoid;
-}
-.diagram svg {
-    max-width: 100%;
-}
+/* 自定义 SVG */
+.diagram { margin: 7mm auto; text-align: center; page-break-inside: avoid; }
+.diagram svg { max-width: 100%; }
 .diagram .caption {
-    font-size: 8.5pt;
-    color: #8a7d6b;
-    font-style: italic;
-    margin-top: 2mm;
     display: block;
+    margin-top: 2.4mm;
+    font-family: __SANS__;
+    font-size: 8pt;
+    color: #8c7b64;
 }
 
-/* ── 文章插图 ── */
-.article-img {
-    margin: 6mm 0;
+/* 文章插图 */
+.article-img { margin: 7mm 0 6mm 0; page-break-inside: avoid; counter-increment: fig; }
+.article-img img { display: block; width: 100%; border-radius: 1.5pt; }
+.article-img .caption {
+    display: block;
+    margin-top: 2.4mm;
+    font-family: __SANS__;
+    font-size: 8pt;
+    color: #8c7b64;
+    line-height: 1.55;
+    text-align: left;
+}
+.article-img .caption::before { content: "图" counter(fig) "　"; color: #4a3d30; font-weight: 700; }
+.article-img .img-placeholder, .article-img .img-missing {
+    padding: 14mm 10mm;
+    border: 1pt dashed #c4b494;
+    border-radius: 2pt;
     text-align: center;
+    font-family: __SANS__;
+    font-size: 9pt;
+}
+.article-img .img-placeholder { background: #f3ede0; color: #b8a88a; }
+.article-img .img-missing { background: #f9f0e0; color: #b0703a; border-color: #d4a574; }
+
+/* 资料来源 */
+.sources {
+    margin-top: 13mm;
+    padding-top: 5mm;
+    border-top: 0.6pt solid #d6c8aa;
+    font-size: 8.4pt;
+    line-height: 1.65;
+    color: #6a5b48;
+    text-align: left;
+}
+.sources h2.sources-title {
+    font-family: __SANS__;
+    font-size: 9pt;
+    font-weight: 700;
+    color: #4a3d30;
+    letter-spacing: 1pt;
+    margin: 0 0 3mm 0;
+}
+.sources ol, .sources ul { padding-left: 5mm; margin: 0; }
+.sources li { margin-bottom: 1.3mm; page-break-inside: avoid; }
+.sources h2.sources-title { page-break-after: avoid; break-after: avoid; }
+.sources p { margin: 0 0 1.3mm 0; }
+.sources strong { border-bottom: none; color: #4a3d30; }
+.sources a { color: #6a5b48; border-bottom: none; word-break: break-all; }
+
+/* 文末版权页 */
+.colophon {
+    display: flex;
+    align-items: flex-end;
+    margin-top: 14mm;
+    padding-top: 5mm;
+    border-top: 0.6pt solid #d6c8aa;
     page-break-inside: avoid;
 }
-.article-img img {
-    max-width: 92%;
-    border-radius: 3pt;
-    border: 0.5pt solid #d6c9a8;
-}
-.article-img .caption {
-    font-size: 8.5pt;
-    color: #8a7d6b;
-    font-style: italic;
-    margin-top: 2mm;
+.colophon .colo-text { flex: 1; }
+.colophon .series {
     display: block;
-}
-.article-img .img-placeholder {
-    padding: 15mm 10mm;
-    background: #f3ede0;
-    border: 1pt dashed #c4b494;
-    border-radius: 3pt;
-    color: #b8a88a;
+    font-family: __LATIN__;
     font-style: italic;
-    font-size: 10pt;
+    font-size: 14pt;
+    color: #4a3d30;
 }
-.article-img .img-missing {
-    padding: 10mm 10mm;
-    background: #f9f0e0;
-    border: 1pt dashed #d4a574;
-    border-radius: 3pt;
-    color: #c4935a;
-    font-style: italic;
-    font-size: 9pt;
+.colophon .colo-line {
+    display: block;
+    margin-top: 1.2mm;
+    font-family: __SANS__;
+    font-size: 8pt;
+    color: #8c7b64;
+    letter-spacing: 0.6pt;
+}
+.colophon .colo-qr { text-align: center; }
+.colophon .colo-qr img { display: block; width: 19mm; height: 19mm; }
+.colophon .colo-qr span {
+    display: block;
+    margin-top: 1.2mm;
+    font-family: __SANS__;
+    font-size: 6pt;
+    color: #8c7b64;
 }
 """
 
+# 封面遮罩：(位置, 色调) → 渐变
+SCRIMS = {
+    ("top", "light"): "linear-gradient(to bottom, rgba(250,246,238,0.93) 0%, rgba(250,246,238,0.80) 24%, rgba(250,246,238,0) 50%)",
+    ("top", "dark"): "linear-gradient(to bottom, rgba(22,17,12,0.82) 0%, rgba(22,17,12,0.58) 26%, rgba(22,17,12,0) 52%)",
+    ("bottom", "dark"): "linear-gradient(to top, rgba(22,17,12,0.86) 0%, rgba(22,17,12,0.62) 28%, rgba(22,17,12,0) 56%)",
+    ("bottom", "light"): "linear-gradient(to top, rgba(250,246,238,0.94) 0%, rgba(250,246,238,0.80) 28%, rgba(250,246,238,0) 56%)",
+}
 
-def md_to_html(md_text, title="Snake Digest", subtitle="一口气搞懂",
-               meta_line="", author="Snake", qr_data=None, qr_image=None,
-               cover_image=None):
-    """将 Markdown 转为带封面的 HTML"""
 
-    html_body = markdown.markdown(
-        md_text,
-        extensions=['tables', 'fenced_code', 'nl2br', 'md_in_html'],
-        output_format='html5'
-    )
+# ── 小工具 ─────────────────────────────────────────────────────────
+def esc(s: str) -> str:
+    return htmllib.escape(s or "", quote=True)
 
-    # 移除正文中的第一个 h1（用在封面上）
-    first_h1_match = re.search(r'<h1>(.*?)</h1>', html_body)
-    if first_h1_match:
-        extracted_title = first_h1_match.group(1)
-        if not title or title == "Snake Digest":
-            title = extracted_title
-        html_body = html_body.replace(first_h1_match.group(0), '', 1)
 
-    css = CSS_TEMPLATE.replace("HEADER_TEXT", title)
+def css_str(s: str) -> str:
+    """放进 CSS content:"…" 的字符串必须转义，否则英文双引号会让整条规则失效。"""
+    return (s or "").replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
 
-    # 生成/嵌入二维码
-    qr_html = ""
-    if qr_image:
-        # 直接嵌入用户提供的二维码图片
-        import base64 as b64mod
-        ext = os.path.splitext(qr_image)[1].lower()
-        mime_map = {'.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp'}
-        mime = mime_map.get(ext, 'image/jpeg')
-        with open(qr_image, 'rb') as qf:
-            qr_b64 = b64mod.b64encode(qf.read()).decode('utf-8')
-        qr_html = f'<div class="cover-qr"><img src="data:{mime};base64,{qr_b64}" /><span class="qr-hint">微信扫码添加好友</span></div>'
-    elif qr_data:
+
+def strip_md(s: str) -> str:
+    s = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", s)
+    s = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", s)
+    s = re.sub(r"(\*\*|__|\*|`)", "", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def cjk_quotes(s: str) -> str:
+    """标题等短文本里的英文直引号 "…" 换成中文弯引号 “…”。"""
+    out, open_q = [], True
+    for ch in s or "":
+        if ch == '"':
+            out.append("“" if open_q else "”")
+            open_q = not open_q
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _units(text: str) -> float:
+    """估算宽度：汉字和全角标点算 1，英文数字算 0.55。"""
+    return sum(1.0 if (ord(c) >= 0x2E80 or c in "“”‘’") else 0.55 for c in text)
+
+
+def auto_break(title: str, width_mm: float, size_pt: float) -> list:
+    """没写 | 的长标题：一行放不下时，在最靠近中间的标点后断开。"""
+    if "|" in title:
+        return [p.strip() for p in title.split("|") if p.strip()]
+    per_line = width_mm / (size_pt * 0.3528 + 0.28)
+    if _units(title) <= per_line:
+        return [title]
+    marks = [i + 1 for i, c in enumerate(title[:-1]) if c in "，？！：；、—,?!:;"]
+    if not marks:
+        return [title]
+    mid = len(title) / 2
+    cut = min(marks, key=lambda i: abs(i - mid))
+    return [title[:cut].strip(), title[cut:].strip()]
+
+
+def fit_title(parts: list, width_mm: float, base_pt: float, min_pt: float = 22) -> float:
+    """按最长的一行算字号，保证每行不再被挤出一个孤字。"""
+    n = max(_units(p) for p in parts) * 1.03
+    size = (width_mm / n - 0.28) / 0.3528
+    return round(max(min_pt, min(base_pt, size)), 1)
+
+
+def cn_num(n: int) -> str:
+    digits = "零一二三四五六七八九"
+    if n < 10:
+        return digits[n]
+    if n < 20:
+        return "十" + (digits[n % 10] if n % 10 else "")
+    if n < 100:
+        return digits[n // 10] + "十" + (digits[n % 10] if n % 10 else "")
+    return str(n)
+
+
+def file_to_data_uri(path: str) -> str:
+    ext = os.path.splitext(path)[1].lower()
+    mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+            ".webp": "image/webp", ".gif": "image/gif"}.get(ext, "image/jpeg")
+    with open(path, "rb") as f:
+        return f"data:{mime};base64,{base64.b64encode(f.read()).decode('ascii')}"
+
+
+# ── 图片处理：裁纸边 + 压缩 ─────────────────────────────────────────
+def trim_paper_border(im, max_frac: float = 0.15):
+    """
+    裁掉四周颜色一致的浅色纸边（水彩风插画经常自带一圈白纸边）。
+    至少三条边都检测到纸边才裁，避免把单边的浅色天空误裁掉。
+    返回 (图片, (左, 上, 右, 下) 像素) ；没裁时第二项为 None。
+    """
+    import numpy as np
+    from PIL import Image
+
+    rgb = im.convert("RGB")
+    W, H = rgb.size
+    scale = min(1.0, 480 / max(W, H))
+    sm = rgb.resize((max(1, int(W * scale)), max(1, int(H * scale))), Image.BILINEAR) if scale < 1 else rgb
+    a = np.asarray(sm).astype(np.int16)
+    h, w, _ = a.shape
+    k = max(2, min(h, w) // 60)
+    corners = [a[:k, :k], a[:k, -k:], a[-k:, :k], a[-k:, -k:]]
+    means = [c.reshape(-1, 3).mean(0) for c in corners]
+    light = [m for m in means if m.mean() > 215]
+    if len(light) < 3:
+        return im, None
+    ref = np.median(np.array(light), axis=0)
+    near = np.abs(a - ref).max(axis=2) < 26
+    rows, cols = near.mean(axis=1), near.mean(axis=0)
+
+    def scan(fracs):
+        solid = 0
+        for f in fracs:
+            if f >= 0.92:
+                solid += 1
+            else:
+                break
+        feather = solid
+        if solid:
+            for f in fracs[solid:]:  # 水彩边缘是毛的，再往里吃掉“半纸半画”的过渡带
+                if f >= 0.40:
+                    feather += 1
+                else:
+                    break
+        return solid, feather
+
+    lim_h, lim_w = int(h * max_frac), int(w * max_frac)
+    found = {
+        "t": scan(rows[: lim_h + 1]), "b": scan(rows[::-1][: lim_h + 1]),
+        "l": scan(cols[: lim_w + 1]), "r": scan(cols[::-1][: lim_w + 1]),
+    }
+    hit = {s: v for s, v in found.items() if v[0] >= max(2, 0.008 * (h if s in "tb" else w))}
+    if len(hit) < 3:
+        return im, None
+
+    def to_full(side, dim_sm, dim_full):
+        if side not in hit:
+            return 0
+        px = (hit[side][1] + dim_sm * 0.015 + 1) / dim_sm * dim_full  # 多吃 1.5% 余量，清掉毛边残块
+        return int(min(px, dim_full * max_frac))
+
+    L, R = to_full("l", w, W), to_full("r", w, W)
+    T, B = to_full("t", h, H), to_full("b", h, H)
+    if W - L - R < W * 0.5 or H - T - B < H * 0.5:
+        return im, None
+    return im.crop((L, T, W - R, H - B)), (L, T, R, B)
+
+
+def prepare_image(path: str, max_edge: int = 2000, trim: bool = True, compress: bool = True):
+    """返回 (data_uri, 处理说明, PIL 图像或 None)。Pillow 不可用时原样嵌入。"""
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        return file_to_data_uri(path), "未安装 Pillow，原图嵌入", None
+
+    im = ImageOps.exif_transpose(Image.open(path))
+    notes, box = [], None
+    if trim:
+        try:
+            im, box = trim_paper_border(im)
+        except Exception as e:  # numpy 缺失等情况：跳过裁边，不影响出图
+            notes.append(f"裁边跳过（{type(e).__name__}）")
+        if box:
+            notes.append("裁掉纸边 左{} 上{} 右{} 下{} px".format(*box))
+    if not compress and not box:
+        return file_to_data_uri(path), "；".join(notes) or "原图", im
+
+    if compress and max(im.size) > max_edge:
+        im.thumbnail((max_edge, max_edge), Image.LANCZOS)
+        notes.append(f"缩放到 {im.size[0]}×{im.size[1]}")
+    has_alpha = im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info)
+    buf = io.BytesIO()
+    if has_alpha:
+        im.save(buf, "PNG")
+        mime = "image/png"
+    else:
+        im.convert("RGB").save(buf, "JPEG", quality=88 if compress else 95, optimize=True, progressive=True)
+        mime = "image/jpeg"
+    data = buf.getvalue()
+    notes.append(f"{len(data) // 1024} KB")
+    return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}", "；".join(notes), im
+
+
+def analyze_cover(im):
+    """
+    按 A4 比例裁出封面实际可见的画面，比较上下两块哪边更“安静”（边缘少、明暗起伏小），
+    标题就放那边；再按那块的亮度决定用浅色遮罩+深字，还是深色遮罩+白字。
+    """
+    from PIL import ImageFilter, ImageStat
+
+    g = im.convert("L")
+    W, H = g.size
+    target = 210 / 297
+    if W / H > target:
+        nw = int(H * target)
+        g = g.crop(((W - nw) // 2, 0, (W - nw) // 2 + nw, H))
+    else:
+        nh = int(W / target)
+        g = g.crop((0, (H - nh) // 2, W, (H - nh) // 2 + nh))
+    g.thumbnail((320, 320))
+    w, h = g.size
+    edges = g.filter(ImageFilter.FIND_EDGES).crop((2, 2, w - 2, h - 2))
+    g = g.crop((2, 2, w - 2, h - 2))
+    w, h = g.size
+    band = int(h * 0.38)
+    top, bot = (0, 0, w, band), (0, h - band, w, h)
+
+    def busy(box):
+        return ImageStat.Stat(edges.crop(box)).mean[0] + 0.25 * ImageStat.Stat(g.crop(box)).stddev[0]
+
+    bt, bb = busy(top), busy(bot)
+    layout = "top" if bt < bb * 0.85 else "bottom"
+    region = top if layout == "top" else bot
+    lum = ImageStat.Stat(g.crop(region)).mean[0]
+    tone = "light" if lum >= 150 else "dark"
+    return layout, tone, f"上方繁忙度 {bt:.1f}，下方 {bb:.1f}，标题区亮度 {lum:.0f}"
+
+
+# ── Markdown 解析 ───────────────────────────────────────────────────
+def split_front(md_text: str):
+    """取出第一个 # 标题和它下面紧挨着的元信息引用块，返回 (标题, 元信息, 剩余正文)。"""
+    lines = md_text.splitlines()
+    title, meta = None, None
+    h1 = None
+    for i, line in enumerate(lines):
+        if line.startswith("## "):
+            break
+        m = re.match(r"^#\s+(.+?)\s*#*\s*$", line)
+        if m:
+            title, h1 = strip_md(m.group(1)), i
+            break
+    if h1 is None:
+        return None, None, md_text
+    del lines[h1]
+    j = h1
+    while j < len(lines) and not lines[j].strip():
+        j += 1
+    k = j
+    while k < len(lines) and lines[k].lstrip().startswith(">"):
+        k += 1
+    if k > j:
+        text = strip_md(" ".join(l.lstrip()[1:].strip() for l in lines[j:k]))
+        if re.search(r"领域|类型|日期", text):
+            meta = text
+            del lines[j:k]
+    return title, meta, "\n".join(lines)
+
+
+def enhance_body(html_body: str, endmark: bool = True) -> str:
+    """导语、章节序号、资料来源区、文末句号块。"""
+    # 1) 导语：正文第一个块是段落时，把它排成导语
+    stripped = html_body.lstrip()
+    if stripped.startswith("<p>"):
+        html_body = html_body.replace("<p>", '<p class="lede">', 1)
+
+    # 2) 资料来源：识别标题，把它到文末的内容包进 .sources
+    src = None
+    for m in re.finditer(r"<h2>(.*?)</h2>", html_body, flags=re.S):
+        if strip_md(re.sub(r"<[^>]+>", "", m.group(1))) in SOURCES_TITLES:
+            src = m
+            break
+    main, tail = (html_body[: src.start()], html_body[src.start():]) if src else (html_body, "")
+    if src:
+        tail = re.sub(r"^<h2>", '<h2 class="sources-title">', tail, count=1)
+        tail = f'<section class="sources">{tail}</section>'
+
+    # 3) 章节序号：一、二、三……
+    counter = {"n": 0}
+
+    def number(m):
+        counter["n"] += 1
+        return f'<h2><span class="sec-no">{cn_num(counter["n"])}</span>{m.group(1)}</h2>'
+
+    main = re.sub(r"<h2>(.*?)</h2>", number, main, flags=re.S)
+
+    # 4) 文末句号块
+    if endmark:
+        idx = main.rfind("</p>")
+        if idx != -1:
+            main = main[:idx] + '<span class="endmark"></span>' + main[idx:]
+    return main + tail
+
+
+def build_qr_uri(qr_data=None, qr_image=None):
+    if qr_image and os.path.isfile(qr_image):
+        return file_to_data_uri(qr_image)
+    if qr_data:
         try:
             import qrcode
-            import io, base64
             qr = qrcode.QRCode(version=1, box_size=6, border=2,
                                error_correction=qrcode.constants.ERROR_CORRECT_M)
             qr.add_data(qr_data)
             qr.make(fit=True)
-            qr_img = qr.make_image(fill_color="#5c4e3c", back_color="#faf6ee")
             buf = io.BytesIO()
-            qr_img.save(buf, format='PNG')
-            qr_b64 = base64.b64encode(buf.getvalue()).decode('utf-8')
-            qr_html = f'<div class="cover-qr"><img src="data:image/png;base64,{qr_b64}" /><span class="qr-hint">扫码关注</span></div>'
+            qr.make_image(fill_color="#2b241e", back_color="#ffffff").save(buf, format="PNG")
+            return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
         except ImportError:
-            qr_html = ""
+            print("[WARN] 未安装 qrcode，跳过二维码")
+    return None
 
-    # 封面图片
-    cover_img_b64 = None
-    if cover_image and os.path.isfile(cover_image):
-        import base64 as b64mod2
-        ext = os.path.splitext(cover_image)[1].lower()
-        mime_map = {'.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp'}
-        mime = mime_map.get(ext, 'image/jpeg')
-        with open(cover_image, 'rb') as cf:
-            cover_img_b64 = f"data:{mime};base64,{b64mod2.b64encode(cf.read()).decode('utf-8')}"
 
-    if cover_img_b64:
-        cover_html = f"""
-    <div class="cover has-image" style="background-image: url('{cover_img_b64}');">
-        <div class="overlay">
-            <h1>{title}</h1>
-            <div class="subtitle">{subtitle}</div>
-            <div class="brand">@潇潇蛇</div>
-            {qr_html}
-        </div>
-    </div>
-        """
+def md_to_html(md_text, title=None, subtitle="一口气搞懂", meta_line=None, author="Snake",
+               qr_data=None, qr_image=None, cover_image=None, cover_layout="auto",
+               cover_tone="auto", trim=True, compress=True, log=print):
+    """Markdown → 带封面的完整 HTML。title 里的 | 表示封面上手动换行。"""
+    import markdown
+
+    md_title, md_meta, body_md = split_front(md_text)
+    title = title if title and title != "Snake Digest" else (md_title or "Snake Digest")
+    meta_line = meta_line if meta_line is not None else md_meta
+    title, subtitle = cjk_quotes(title), cjk_quotes(subtitle)
+    meta_line = cjk_quotes(meta_line) if meta_line else meta_line
+    title_plain = "".join(p.strip() for p in title.split("|"))
+    header = title_plain if len(title_plain) <= 28 else title_plain[:27] + "…"
+
+    html_body = markdown.markdown(
+        body_md, extensions=["tables", "fenced_code", "nl2br", "md_in_html"], output_format="html5"
+    )
+    html_body = enhance_body(html_body)
+
+    css = (CSS_TEMPLATE.replace("__HEADER__", css_str(header)).replace("__SERIF__", SERIF)
+           .replace("__SANS__", SANS).replace("__LATIN__", LATIN))
+
+    qr_uri = build_qr_uri(qr_data, qr_image)
+    meta_html = f'<div class="cover-meta">{esc(meta_line)}</div>' if meta_line else ""
+    sub_html = f'<div class="cover-sub">{esc(subtitle)}</div>' if subtitle else ""
+
+    cover_uri = None
+    if cover_image:
+        if os.path.isfile(cover_image):
+            cover_uri, note, cim = prepare_image(cover_image, max_edge=2400, trim=trim, compress=compress)
+            log(f"[封面] {note}")
+            layout, tone = cover_layout, cover_tone
+            if cim is not None and (layout == "auto" or tone == "auto"):
+                a_layout, a_tone, why = analyze_cover(cim)
+                layout = a_layout if layout == "auto" else layout
+                tone = a_tone if tone == "auto" else tone
+                log(f"[封面] 版式 {layout} / {tone}（{why}）")
+            layout = "bottom" if layout == "auto" else layout
+            tone = "dark" if tone == "auto" else tone
+        else:
+            log(f"[WARN] 找不到封面图：{cover_image}，改用无图封面")
+
+    if cover_uri:
+        width, base = (166, 31) if layout == "top" else (136, 31)
     else:
-        cover_html = f"""
-    <div class="cover no-image">
-        <div class="overlay">
-            <hr class="top-rule">
-            <h1>{title}</h1>
-            <div class="subtitle">{subtitle}</div>
-            {"<div class='author'>" + meta_line + "</div>" if meta_line else ""}
-            <div class="divider-ornament">◆</div>
-            <div class="brand">@潇潇蛇</div>
-            {qr_html}
-        </div>
-    </div>
-        """
+        width, base = 154, 34
+    title_parts = auto_break(title, width, base)
+    title_size = fit_title(title_parts, width, base)
+    title_html = "<br/>".join(esc(p) for p in title_parts)
+    title_style = f' style="font-size: {title_size}pt;"'
 
-    full_html = f"""<!DOCTYPE html>
+    if cover_uri:
+        scrim = SCRIMS[(layout, tone)]
+        css += f"""
+@page :first {{
+    background-color: #faf6ee;
+    background-image: {scrim}, url("{cover_uri}");
+    background-size: 100% 100%, cover;
+    background-position: center, center;
+    background-repeat: no-repeat;
+}}
+"""
+        qr_html = f'<div class="cover-qr"><img src="{qr_uri}"/><span>{QR_HINT}</span></div>' if qr_uri else ""
+        cover_html = f"""
+<section class="cover has-image layout-{layout} tone-{tone}">
+  <div class="cover-block">
+    <span class="series">{SERIES}</span>
+    <h1 class="cover-title"{title_style}>{title_html}</h1>
+    {sub_html}
+    <div class="cover-rule"></div>
+    {meta_html}
+    <div class="cover-brand">{BRAND}</div>
+  </div>
+  {qr_html}
+</section>"""
+    else:
+        qr_html = f'<div class="cover-qr"><img src="{qr_uri}"/><span>{QR_HINT}</span></div>' if qr_uri else ""
+        cover_html = f"""
+<section class="cover no-image">
+  <div class="ni-top"><span class="series">{SERIES}</span><span class="tag">{SERIES_TAG}</span></div>
+  <div class="cover-block">
+    <h1 class="cover-title"{title_style}>{title_html}</h1>
+    {sub_html}
+    <div class="cover-rule"></div>
+    {meta_html}
+  </div>
+  <div class="ni-foot">{BRAND}</div>
+  {qr_html}
+</section>"""
+
+    if qr_uri:
+        colophon = f"""
+<div class="colophon">
+  <div class="colo-text"><span class="series">{SERIES}</span><span class="colo-line">{SERIES_TAG}</span><span class="colo-line">{BRAND}</span></div>
+  <div class="colo-qr"><img src="{qr_uri}"/><span>{QR_HINT}</span></div>
+</div>"""
+    else:
+        colophon = f"""
+<div class="colophon"><div class="colo-text"><span class="series">{SERIES}</span><span class="colo-line">{SERIES_TAG}　{BRAND}</span></div></div>"""
+
+    return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-    <meta charset="UTF-8">
-    <style>{css}</style>
+<meta charset="UTF-8">
+<title>{esc(title_plain)}</title>
+<style>{css}</style>
 </head>
 <body>
 {cover_html}
 {html_body}
+{colophon}
 </body>
 </html>"""
 
-    return full_html
+
+def check_update(timeout: float = 4.0):
+    """GitHub 是版本权威：发现更新的版本就提醒（联网失败时静默）。"""
+    if os.environ.get("SNAKE_DIGEST_SKIP_UPDATE_CHECK"):
+        return
+    try:
+        import urllib.request
+        with urllib.request.urlopen(REMOTE_VERSION_URL, timeout=timeout) as r:
+            remote = r.read().decode("utf-8").strip()
+    except Exception:
+        return
+    if remote and __version__ != "unknown" and remote > __version__:
+        print(f"[提醒] GitHub 上的 snake-digest 是 {remote}，当前运行的是 {__version__}。"
+              f"请提醒用户在 claude.ai 重新保存最新版技能。")
+
+
+def add_common_args(parser):
+    parser.add_argument("--title", default=None, help="封面标题，| 处手动换行")
+    parser.add_argument("--subtitle", default="一口气搞懂", help="副标题")
+    parser.add_argument("--meta", default=None, help="元信息行，如：领域：…｜类型：…｜日期：…")
+    parser.add_argument("--author", default="Snake", help="作者名（保留参数）")
+    parser.add_argument("--qr", default=None, help="用链接生成二维码")
+    parser.add_argument("--qr-image", default=None, help="二维码图片路径")
+    parser.add_argument("--cover-image", default=None, help="封面图路径")
+    parser.add_argument("--cover-layout", default="auto", choices=["auto", "top", "bottom"])
+    parser.add_argument("--cover-tone", default="auto", choices=["auto", "light", "dark"])
+    parser.add_argument("--no-trim", action="store_true", help="不裁图片纸边")
+    parser.add_argument("--no-compress", action="store_true", help="不压缩图片")
+    parser.add_argument("--no-update-check", action="store_true", help="不检查新版本")
+
+
+def render_pdf(html: str, output: str):
+    from weasyprint import HTML
+    html_path = os.path.splitext(output)[0] + ".html"
+    with open(html_path, "w", encoding="utf-8") as f:
+        f.write(html)
+    print(f"[OK] HTML 已生成: {html_path}")
+    HTML(string=html).write_pdf(output)
+    print(f"[OK] PDF 已生成: {output} ({os.path.getsize(output) / 1024:.1f} KB)")
 
 
 def main():
     parser = argparse.ArgumentParser(description="Snake Digest Markdown → PDF")
     parser.add_argument("input", help="输入的 Markdown 文件路径")
     parser.add_argument("output", help="输出的 PDF 文件路径")
-    parser.add_argument("--title", default=None, help="文章标题")
-    parser.add_argument("--subtitle", default="一口气搞懂", help="副标题")
-    parser.add_argument("--author", default="Snake", help="作者名")
-    parser.add_argument("--qr", default=None, help="封面二维码链接（如小红书主页URL）")
-    parser.add_argument("--qr-image", default=None, help="封面二维码图片文件路径")
-    parser.add_argument("--cover-image", default=None, help="封面主题图片文件路径")
+    add_common_args(parser)
     args = parser.parse_args()
+
+    print(f"[snake-digest {__version__}]")
+    if not args.no_update_check:
+        check_update()
 
     with open(args.input, "r", encoding="utf-8") as f:
         md_text = f.read()
 
-    meta_line = ""
-    for line in md_text.split("\n"):
-        stripped = line.strip().lstrip(">").strip()
-        if "领域" in stripped or "类型" in stripped or "日期" in stripped:
-            meta_line = stripped
-            break
-
     html = md_to_html(
-        md_text,
-        title=args.title or "Snake Digest",
-        subtitle=args.subtitle,
-        meta_line=meta_line,
-        author=args.author,
-        qr_data=args.qr,
-        qr_image=args.qr_image,
-        cover_image=args.cover_image
+        md_text, title=args.title, subtitle=args.subtitle, meta_line=args.meta,
+        author=args.author, qr_data=args.qr, qr_image=args.qr_image,
+        cover_image=args.cover_image, cover_layout=args.cover_layout,
+        cover_tone=args.cover_tone, trim=not args.no_trim, compress=not args.no_compress,
     )
-
-    html_path = args.output.replace('.pdf', '.html')
-    with open(html_path, 'w', encoding='utf-8') as f:
-        f.write(html)
-    print(f"[OK] HTML 已生成: {html_path}")
-
-    from weasyprint import HTML
-    HTML(string=html).write_pdf(args.output)
-    size_kb = os.path.getsize(args.output) / 1024
-    print(f"[OK] PDF 已生成: {args.output} ({size_kb:.1f} KB)")
+    render_pdf(html, args.output)
 
 
 if __name__ == "__main__":

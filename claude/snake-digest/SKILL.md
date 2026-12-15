@@ -17,13 +17,16 @@ description: |
 
 你正在执行一次Snake Digest科普长文写作。最终产出一份**排版精美的PDF长文**。
 
+> **版本**：见技能目录下的 `VERSION` 文件。GitHub 仓库 `XxSnake/snake-skills` 的 `claude/snake-digest/` 是版本权威。脚本运行时第一行会打印版本号；如果打印出“GitHub 上有更新版本”的提醒，交付时原话转告用户，请他在 claude.ai 重新保存最新版技能。
+
 ---
 
 ## 前置准备
 
 ### 环境准备
 
-1. **确认PDF转换脚本可用**：本Skill自带 `scripts/md_to_pdf.py`（基于WeasyPrint），用于将最终Markdown转为PDF。确保依赖已安装：`pip install weasyprint markdown --break-system-packages`。
+1. **确认PDF转换脚本可用**：本Skill自带 `scripts/md_to_pdf.py`（排版）、`scripts/merge_images.py`（合成配图）、`scripts/verify_pdf.py`（交付前自检），都基于WeasyPrint。确保依赖已安装：`pip install weasyprint markdown pillow --break-system-packages`。
+2. **只用技能自带的脚本出图**，不要在外面另套一层脚本改CSS。版式需要调整时用脚本参数（`--title` 的 `|` 断行、`--cover-layout`、`--cover-tone`）；如果确实是脚本的bug，告诉用户，修在技能里（GitHub），而不是只修这一次。
 
 ### 明确主题
 
@@ -428,21 +431,46 @@ description: |
 
 ## 第四步：生成PDF
 
-文章写完后，使用本Skill自带的 `scripts/md_to_pdf.py` 将Markdown转为PDF。
+文章写完后，使用本Skill自带的 `scripts/md_to_pdf.py` 将Markdown转为PDF，再用 `scripts/verify_pdf.py` 自检。
 
 ```bash
-pip install weasyprint markdown --break-system-packages  # 首次使用
-python [skill目录]/scripts/md_to_pdf.py 文章.md output.pdf --title "标题" --subtitle "一口气搞懂XXX"
+pip install weasyprint markdown pillow --break-system-packages  # 首次使用
+python [skill目录]/scripts/md_to_pdf.py 文章.md output.pdf \
+  --title "前半句，|后半句" --subtitle "一口气搞懂XXX" \
+  --qr-image [skill目录]/references/wechat_qr.jpg
+python [skill目录]/scripts/verify_pdf.py output.pdf --title "前半句，|后半句" --render-dir check/
 ```
 
 ### Markdown写作规范
 
-- 第一行用 `# 标题` 作为文章标题（自动用于封面）
-- 用 `##` 作为主要章节标题（用口语化短句，不用编号）
-- 用 `###` 作为子章节（如有必要）
-- 表格使用标准Markdown语法
-- 引用使用 `>` 语法
-- 加粗使用 `**文本**`
+文章结构固定如下，脚本会按位置自动排版：
+
+```markdown
+# 同一盒药，为什么有人多掏了45块？
+> 领域：医保政策 ｜ 类型：概念递进 ｜ 日期：2026年12月16日
+
+钩子段落：3-5句，全文最重要的100字。
+
+## 第一个章节标题
+……
+## 资料来源
+1. 国家医保局｜2026年全国医疗保障工作会议通稿｜2026-12-12｜https://…
+```
+
+- **标题**：第一行 `# 标题`，自动上封面。超过16个字的标题，用 `--title` 在自然停顿处加 `|` 手动断行（如 `"同一盒药，|为什么有人多掏了45块？"`）；不加时脚本会在最靠近中间的标点后自动断开，并按行宽自动定字号，不会挤出孤字。中文标题用中文引号“”。
+- **元信息**：紧跟在 `# 标题` 下面的一行引用块，格式 `领域：… ｜ 类型：… ｜ 日期：…`。只认这个位置；它会显示在封面上，并从正文里拿掉。不要在别处写含“领域/类型/日期”的引用块来当元信息。
+- **导语**：第一个 `##` 之前的第一段会自动排成大字导语。把钩子写成一段，不要拆成好几段。
+- **章节**：`##` 章节会自动编号为 一、二、三……，标题本身不要写编号。`###` 作子章节（如有必要）。
+- **加粗**：`**文本**` 会显示成朱红色下划线（像老师用红笔划线）。每段最多一处，只给真正的关键词；加粗多了就没有重点了。
+- **资料来源**：文末固定一节 `## 资料来源`，有序列表，每条写 `机构或媒体｜标题或内容说明｜日期｜链接`，3-10条，只列实际用到的来源。脚本会排成小字附录，不参与章节编号。正文里不插脚注编号，保持叙事干净。
+- 表格使用标准Markdown语法；引用使用 `>` 语法（显示为左侧细线的引文，不是斜体）。
+- 结尾不用自己写“完”：最后一段末尾会自动加一个朱红色小方块，文末自动附版权页（带二维码）。
+
+### 交付前自检（必做）
+
+`verify_pdf.py` 会检查：封面四边有没有露出纸色底、正文每页有没有页眉、有没有空白页、有没有“图片缺失”框和漏出来的 Markdown 符号。自检不通过不要交付。
+
+自检通过后，用 Read 打开 `check/cover.png`（封面）和 `check/sheet.png`（全书缩略图）看一眼：封面标题有没有压住画面主体、有没有孤字，组件有没有被挤坏、有没有大块不正常的空白。
 
 ### 文件命名和交付
 
@@ -475,6 +503,8 @@ python [skill目录]/scripts/md_to_pdf.py 文章.md output.pdf --title "标题" 
 - 构图大气、视觉冲击力强，适合铺满整个A4页面
 - 能一眼传达文章的主题或核心意象
 - 不要有具体的场景细节（那是正文插图的事），更偏氛围和概念感
+- **上方三分之一留给标题**：天空、雾、纯色背景这类安静的区域，主体放在中下部。脚本会自动把标题放到画面更安静的一侧，但构图时先留好位置效果最好
+- **满幅出血**：画面铺满到四边，不要水彩纸边、白边、画框
 
 **2. 在文章MD中插入占位符**
 
@@ -498,8 +528,8 @@ python [skill目录]/scripts/md_to_pdf.py 文章.md output.pdf --title "标题" 
 
 - 风格：暖色调水彩/淡彩插画（warm-toned watercolor editorial illustration）
 - 色调：偏暖黄、米白、棕褐，与泛黄纸张背景协调
-- 构图：简洁清晰，主体突出
-- 比例：正文插图用横版 16:9，封面图用竖版 9:16
+- 构图：简洁清晰，主体突出；画面铺满到四边，不要纸边、白边、画框
+- 比例：封面图竖版 2:3（最接近A4），正文插图横版 3:2
 - 硬性规则：画面中不要出现任何文字、字母、数字、标签
 
 ## 图片清单
@@ -507,10 +537,11 @@ python [skill目录]/scripts/md_to_pdf.py 文章.md output.pdf --title "标题" 
 ### 封面图（保存为 img_cover.png）
 
 **用途**：PDF封面满铺背景图，需要大气、有视觉冲击力
-**比例**：竖版 9:16（注意：封面图是竖版，跟正文插图的横版16:9不同）
+**比例**：竖版 2:3（注意：封面图是竖版，跟正文插图的横版不同）
+**构图**：上方三分之一保持安静留白（天空/雾/纯色），用来放标题；主体放在中下部
 
 **Prompt**：
-warm-toned watercolor editorial illustration, [宏观概念性描述], grand cinematic composition, atmospheric, vertical 9:16 portrait format, soft golden lighting, no text no labels no letters no numbers in the image
+warm-toned watercolor editorial illustration, [宏观概念性描述], grand cinematic composition, atmospheric, main subject in the lower two thirds, calm uncluttered upper third with soft sky or plain background, vertical 2:3 portrait format, full-bleed edge-to-edge, no white border, no paper margin, no frame, soft golden lighting, no text no labels no letters no numbers in the image
 
 ---
 
@@ -519,7 +550,7 @@ warm-toned watercolor editorial illustration, [宏观概念性描述], grand cin
 **要画什么**：[中文描述]
 
 **Prompt**：
-warm-toned watercolor editorial illustration, [英文描述], soft golden lighting, clean composition, no text no labels no letters no numbers in the image
+warm-toned watercolor editorial illustration, [英文描述], soft golden lighting, clean composition, horizontal 3:2, full-bleed edge-to-edge, no white border, no frame, no text no labels no letters no numbers in the image
 
 ---
 
@@ -528,6 +559,7 @@ warm-toned watercolor editorial illustration, [英文描述], soft golden lighti
 
 **Prompt写作规则**：
 - 每张开头锚定 `warm-toned watercolor editorial illustration`
+- 每张都加 `full-bleed edge-to-edge, no white border, no frame`：水彩风格很容易被画成带一圈白纸边的样子，铺到封面上就是白边
 - 每张末尾加 `no text no labels no letters no numbers in the image`
 - 中文描述让用户看懂画的是什么，英文Prompt给模型用，两个都写
 - 场景要具体——有人物、有环境、有动作、有光线
@@ -537,24 +569,34 @@ warm-toned watercolor editorial illustration, [英文描述], soft golden lighti
 
 告诉用户：
 - 把图片任务文件的内容粘贴给ChatGPT
-- 下载生成的图片（按文件名保存）
+- 下载生成的图片，按文件名保存，或者直接打包成 zip
 - 上传回来
 
-**5. 用户上传图片后，合成最终PDF**
+**5. 用户上传图片后，先对上文件名**
 
-用户上传图片后，运行合成脚本。注意 `img_cover.png` 用作封面背景，不走占位符合成：
+上传后的文件名通常是随机的（比如 `43db73e3-image.png`），不能直接 `cp img_*.png`。按这个顺序处理：
+
+1. 如果是 zip，解压到一个新建的空目录
+2. 用 Read 逐张看图，对照图片任务单的中文描述，判断每张是 `img_cover`、`img_01`……中的哪一张
+3. 按判断结果复制到 `/home/claude/digest_images/`，改成对应文件名（扩展名保持原样）
+4. 在回复里列出对应关系（原文件名 → 新文件名），拿不准的那张直接问用户
+
+**6. 合成最终PDF并自检**
+
+`img_cover` 用作封面背景，通过 `--cover-image` 传入，不走占位符合成。图片压缩（长边≤2000px、转 q88 JPG）和裁掉四周浅色纸边都由脚本自动完成，不需要手动转格式：
 
 ```bash
-# 收集图片到一个目录
-mkdir -p /home/claude/digest_images
-cp /mnt/user-data/uploads/img_*.png /home/claude/digest_images/
-
-# 合成（img_cover.png 通过 --cover-image 传入，微信二维码已存在skill目录下）
 python [skill目录]/scripts/merge_images.py 文章.md /home/claude/digest_images/ output.pdf \
-  --title "标题" --subtitle "一口气搞懂XXX" \
+  --title "前半句，|后半句" --subtitle "一口气搞懂XXX" \
   --cover-image /home/claude/digest_images/img_cover.png \
   --qr-image [skill目录]/references/wechat_qr.jpg
+python [skill目录]/scripts/verify_pdf.py output.pdf --title "前半句，|后半句" --render-dir check/
 ```
+
+封面版式由脚本自动判断：比较画面上下两块哪边更安静，标题就放那边；再按那块的明暗选浅色遮罩配深色字，或深色遮罩配白字。运行日志里会打印判断结果。看了 `check/cover.png` 觉得不合适，再用参数覆盖：
+- `--cover-layout top|bottom`：标题放上方还是下方
+- `--cover-tone light|dark`：浅色遮罩配深色字，还是深色遮罩配白字
+- `--no-trim`：画面本身就该有浅色边（极少见）时，关掉自动裁边
 
 ---
 
@@ -582,7 +624,10 @@ python [skill目录]/scripts/merge_images.py 文章.md /home/claude/digest_image
 - [ ] 关键数据嵌入了叙事场景中，而不是干巴巴地列出来？
 - [ ] 段落之间有自然过渡，读起来有"停不下来"的感觉？
 - [ ] 每隔2-3个章节至少有一个可视化组件（表格/卡片/图表）？
-- [ ] 最后一节提炼了一个读者可以带走的认知框架？
+- [ ] 最后一个正文章节提炼了一个读者可以带走的认知框架？
 - [ ] 没有触犯绝对禁区里的任何一条？
 - [ ] 搜不到的信息诚实标注了，没有编造？
-- [ ] PDF排版美观、可读性好？
+- [ ] 文末有 `## 资料来源`，关键数据都能在里面找到出处？
+- [ ] 加粗每段最多一处？钩子写成了一段（会排成导语）？
+- [ ] `verify_pdf.py` 自检通过？
+- [ ] 看过 `check/cover.png` 和 `check/sheet.png`：封面四边铺满、标题没有孤字、没压住画面主体，正文组件没被挤坏？
