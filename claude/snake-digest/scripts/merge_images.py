@@ -55,7 +55,7 @@ def merge_images_into_md(md_text, image_dir, trim=True, compress=True, log=print
         found += 1
         uri, note, _ = prepare_image(path, max_edge=2000, trim=trim, compress=compress)
         log(f"[图] {img_id} ← {os.path.basename(path)}（{note}）")
-        return f'<div class="article-img"><img src="{uri}" alt="{esc(caption)}"/>{cap}</div>'
+        return f'<div class="article-img" id="fig-{img_id}"><img src="{uri}" alt="{esc(caption)}"/>{cap}</div>'
 
     result = re.sub(pattern, replacer, md_text)
     log(f"[INFO] 找到 {found} 张图片")
@@ -91,7 +91,7 @@ def main():
         cover_image=args.cover_image, cover_layout=args.cover_layout,
         cover_tone=args.cover_tone, trim=not args.no_trim, compress=not args.no_compress,
     )
-    render_pdf(html, args.output)
+    render_pdf(html, args.output, fit_figures=not args.no_fit)
 
 
 if __name__ == "__main__":

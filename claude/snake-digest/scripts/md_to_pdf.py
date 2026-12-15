@@ -292,6 +292,7 @@ p strong, li strong, p b, li b {
     padding-bottom: 0.2pt;
 }
 em { font-style: normal; color: #5a4c3c; }
+.nobr { white-space: nowrap; }
 .endmark {
     display: inline-block;
     width: 2.1mm;
@@ -580,7 +581,7 @@ a { color: #6b4a2a; text-decoration: none; border-bottom: 0.4pt dotted #b8a88a; 
 }
 
 /* 自定义 SVG */
-.diagram { margin: 7mm auto; text-align: center; page-break-inside: avoid; }
+.diagram { margin: 7mm auto; text-align: center; page-break-inside: avoid; counter-increment: fig; }
 .diagram svg { max-width: 100%; }
 .diagram .caption {
     display: block;
@@ -588,7 +589,9 @@ a { color: #6b4a2a; text-decoration: none; border-bottom: 0.4pt dotted #b8a88a; 
     font-family: __SANS__;
     font-size: 8pt;
     color: #8c7b64;
+    line-height: 1.55;
 }
+.diagram .caption::before { content: "图" counter(fig) "　"; color: #4a3d30; font-weight: 700; }
 
 /* 文章插图 */
 .article-img { margin: 7mm 0 6mm 0; page-break-inside: avoid; counter-increment: fig; }
@@ -740,6 +743,78 @@ def fit_title(parts: list, width_mm: float, base_pt: float, min_pt: float = 22) 
     return round(max(min_pt, min(base_pt, size)), 1)
 
 
+BLOCK_TAG = re.compile(r"<(p|li|td|th|h[1-6]|blockquote|div|section)\b", re.I)
+SKIP_OPEN = re.compile(r"<(svg|code|pre|style|script)\b", re.I)
+SKIP_CLOSE = re.compile(r"</(svg|code|pre|style|script)\s*>", re.I)
+
+
+def cjk_quotes_html(html_text: str) -> str:
+    """正文里的英文直引号换成中文弯引号；只改文字，不碰标签属性、SVG 和代码。每个段落重新配对。"""
+    out, open_q, skip = [], True, 0
+    for tok in re.split(r"(<[^>]+>)", html_text):
+        if tok.startswith("<"):
+            if SKIP_OPEN.match(tok) and not tok.endswith("/>"):
+                skip += 1
+            elif SKIP_CLOSE.match(tok):
+                skip = max(0, skip - 1)
+            elif BLOCK_TAG.match(tok):
+                open_q = True
+            out.append(tok)
+            continue
+        if skip or '"' not in tok:
+            out.append(tok)
+            continue
+        buf = []
+        for ch in tok:
+            if ch == '"':
+                buf.append("“" if open_q else "”")
+                open_q = not open_q
+            else:
+                buf.append(ch)
+        out.append("".join(buf))
+    return "".join(out)
+
+
+def _bind_tail(inner: str, k0: int = 4) -> str:
+    """把段落最后几个字包进不换行的 span，避免最后一行只剩一两个字；不拆开数字、英文单词和 HTML 实体。"""
+    parts = re.split(r"(<[^>]+>)", inner)
+    for i in range(len(parts) - 1, -1, -1):
+        t = parts[i]
+        if t.startswith("<"):
+            if t.lower().startswith("<br"):
+                return inner
+            continue
+        if not t.strip():
+            continue
+        text = t.rstrip()
+        trail = t[len(text):]
+        if len(text) < k0 + 2:
+            return inner
+        k = k0
+        while k < len(text) - 1 and text[-k - 1].isascii() and text[-k - 1].isalnum() \
+                and text[-k].isascii() and text[-k].isalnum():
+            k += 1
+        amp = text.rfind("&", 0, len(text) - k)
+        if amp != -1 and ";" not in text[amp:len(text) - k] and ";" in text[len(text) - k:]:
+            k = len(text) - amp
+        if k >= len(text):
+            return inner
+        parts[i] = text[:-k] + '<span class="nobr">' + text[-k:] + "</span>" + trail
+        return "".join(parts)
+    return inner
+
+
+def bind_tails(html_text: str) -> str:
+    def para(m):
+        return m.group(1) + _bind_tail(m.group(2)) + m.group(3)
+
+    html_text = re.sub(r"(<p\b[^>]*>)(.*?)(</p>)", para, html_text, flags=re.S)
+    html_text = re.sub(r"(<li\b[^>]*>)((?:(?!<li|<ul|<ol|<p).)*?)(</li>)", para, html_text, flags=re.S)
+    html_text = re.sub(r'(<span class="(?:content|vs-content|side-content|what)">)((?:(?!<span).)*?)(</span>)',
+                       para, html_text, flags=re.S)
+    return html_text
+
+
 def cn_num(n: int) -> str:
     digits = "零一二三四五六七八九"
     if n < 10:
@@ -860,35 +935,40 @@ def prepare_image(path: str, max_edge: int = 2000, trim: bool = True, compress: 
 
 def analyze_cover(im):
     """
-    按 A4 比例裁出封面实际可见的画面，比较上下两块哪边更“安静”（边缘少、明暗起伏小），
-    标题就放那边；再按那块的亮度决定用浅色遮罩+深字，还是深色遮罩+白字。
+    分别模拟“标题在上（画面贴底）”和“标题在下（画面贴顶）”两种裁法，
+    比较标题那块区域哪个更安静（边缘少、明暗起伏小），标题就放那边；
+    再按那块的亮度决定用浅色遮罩+深字，还是深色遮罩+白字。
     """
     from PIL import ImageFilter, ImageStat
 
-    g = im.convert("L")
-    W, H = g.size
+    g0 = im.convert("L")
+    W, H = g0.size
     target = 210 / 297
-    if W / H > target:
-        nw = int(H * target)
-        g = g.crop(((W - nw) // 2, 0, (W - nw) // 2 + nw, H))
-    else:
-        nh = int(W / target)
-        g = g.crop((0, (H - nh) // 2, W, (H - nh) // 2 + nh))
-    g.thumbnail((320, 320))
-    w, h = g.size
-    edges = g.filter(ImageFilter.FIND_EDGES).crop((2, 2, w - 2, h - 2))
-    g = g.crop((2, 2, w - 2, h - 2))
-    w, h = g.size
-    band = int(h * 0.38)
-    top, bot = (0, 0, w, band), (0, h - band, w, h)
 
-    def busy(box):
-        return ImageStat.Stat(edges.crop(box)).mean[0] + 0.25 * ImageStat.Stat(g.crop(box)).stddev[0]
+    def visible(anchor):
+        if W / H > target:  # 比 A4 宽：裁左右，居中
+            nw = int(H * target)
+            return g0.crop(((W - nw) // 2, 0, (W - nw) // 2 + nw, H))
+        nh = int(W / target)  # 比 A4 瘦：裁上下
+        top = H - nh if anchor == "bottom" else 0
+        return g0.crop((0, top, W, top + nh))
 
-    bt, bb = busy(top), busy(bot)
+    def band_stats(g, where):
+        g = g.copy()
+        g.thumbnail((320, 320))
+        w, h = g.size
+        edges = g.filter(ImageFilter.FIND_EDGES).crop((2, 2, w - 2, h - 2))
+        g = g.crop((2, 2, w - 2, h - 2))
+        w, h = g.size
+        band = int(h * 0.38)
+        box = (0, 0, w, band) if where == "top" else (0, h - band, w, h)
+        busy = ImageStat.Stat(edges.crop(box)).mean[0] + 0.25 * ImageStat.Stat(g.crop(box)).stddev[0]
+        return busy, ImageStat.Stat(g.crop(box)).mean[0]
+
+    bt, lt = band_stats(visible("bottom"), "top")   # 标题在上时，上方那块
+    bb, lb = band_stats(visible("top"), "bottom")   # 标题在下时，下方那块
     layout = "top" if bt < bb * 0.85 else "bottom"
-    region = top if layout == "top" else bot
-    lum = ImageStat.Stat(g.crop(region)).mean[0]
+    lum = lt if layout == "top" else lb
     tone = "light" if lum >= 150 else "dark"
     return layout, tone, f"上方繁忙度 {bt:.1f}，下方 {bb:.1f}，标题区亮度 {lum:.0f}"
 
@@ -925,10 +1005,26 @@ def split_front(md_text: str):
 
 def enhance_body(html_body: str, endmark: bool = True) -> str:
     """导语、章节序号、资料来源区、文末句号块。"""
-    # 1) 导语：正文第一个块是段落时，把它排成导语
-    stripped = html_body.lstrip()
-    if stripped.startswith("<p>"):
-        html_body = html_body.replace("<p>", '<p class="lede">', 1)
+    # 1) 导语：开头连续的段落（合计约 160 字以内）排成大字导语，短句开场也能整体放大
+    pos, total, first = 0, 0, True
+    while True:
+        m = re.match(r"\s*<p>(.*?)</p>", html_body[pos:], flags=re.S)
+        if not m:
+            break
+        n = len(re.sub(r"<[^>]+>", "", m.group(1)))
+        if not first and total + n > 160:
+            break
+        start = pos + m.start() + m.group(0).index("<p>")
+        html_body = html_body[:start] + '<p class="lede">' + html_body[start + 3:]
+        pos = start + len('<p class="lede">') + len(m.group(1)) + 4
+        total += n
+        first = False
+        if total > 160:
+            break
+
+    # 图注：去掉手写的“图：”，统一由样式自动编号
+    html_body = re.sub(r'(<span class="caption">)\s*图\s*[：:]\s*', r"\1", html_body)
+    html_body = cjk_quotes_html(html_body)
 
     # 2) 资料来源：识别标题，把它到文末的内容包进 .sources
     src = None
@@ -950,10 +1046,15 @@ def enhance_body(html_body: str, endmark: bool = True) -> str:
 
     main = re.sub(r"<h2>(.*?)</h2>", number, main, flags=re.S)
 
-    # 4) 文末句号块
+    # 4) 段末不留孤字
+    main, tail = bind_tails(main), bind_tails(tail)
+
+    # 5) 文末句号块（放进段末不换行的那一截里，免得小方块自己掉到下一行）
     if endmark:
         idx = main.rfind("</p>")
         if idx != -1:
+            if main[:idx].endswith("</span>") and main.rfind('<span class="nobr">', 0, idx) > main.rfind("</span>", 0, idx - 7):
+                idx -= len("</span>")
             main = main[:idx] + '<span class="endmark"></span>' + main[idx:]
     return main + tail
 
@@ -1029,12 +1130,14 @@ def md_to_html(md_text, title=None, subtitle="一口气搞懂", meta_line=None, 
 
     if cover_uri:
         scrim = SCRIMS[(layout, tone)]
+        # 图比 A4 瘦时要裁上下：标题在上就贴底对齐（裁掉上方留白、保住主体），反之贴顶
+        anchor = "center bottom" if layout == "top" else "center top"
         css += f"""
 @page :first {{
     background-color: #faf6ee;
     background-image: {scrim}, url("{cover_uri}");
     background-size: 100% 100%, cover;
-    background-position: center, center;
+    background-position: center, {anchor};
     background-repeat: no-repeat;
 }}
 """
@@ -1119,15 +1222,82 @@ def add_common_args(parser):
     parser.add_argument("--no-trim", action="store_true", help="不裁图片纸边")
     parser.add_argument("--no-compress", action="store_true", help="不压缩图片")
     parser.add_argument("--no-update-check", action="store_true", help="不检查新版本")
+    parser.add_argument("--no-fit", action="store_true", help="不自动缩小插图来填补页底空白")
 
 
-def render_pdf(html: str, output: str):
+def _walk(box):
+    yield box
+    for c in getattr(box, "children", None) or []:
+        yield from _walk(c)
+
+
+def _body_kids(page):
+    pb = page._page_box
+    roots = [c for c in pb.children if getattr(c, "element_tag", "") == "html"]
+    if not roots or not roots[0].children:
+        return pb, []
+    return pb, list(roots[0].children[0].children)
+
+
+def plan_figure_fit(doc, widths, min_pct=60):
+    """
+    找一张“差一点放不下、被推到下一页开头”的插图，算出缩到多宽能放回上一页的空白里。
+    返回 (图片id, 新宽度百分比) 或 None。依赖 WeasyPrint 的排版结果，出错时返回 None。
+    """
+    mm = 96 / 25.4
+    pages = doc.pages
+    for j in range(2, len(pages)):
+        pb, kids = _body_kids(pages[j])
+        if not kids:
+            continue
+        first = kids[0]
+        el = getattr(first, "element", None)
+        if el is None or "article-img" not in (el.get("class") or "") or not el.get("id"):
+            continue
+        if abs(first.position_y - pb.content_box_y()) > mm:
+            continue
+        ppb, pkids = _body_kids(pages[j - 1])
+        if not pkids:
+            continue
+        last = max(k.position_y + k.margin_height() for k in pkids)
+        avail = ppb.content_box_y() + ppb.height - last
+        imgs = [b for b in _walk(first) if getattr(b, "element_tag", "") == "img"]
+        if not imgs:
+            continue
+        img_h = imgs[0].margin_height()
+        fixed = first.margin_height() - img_h + 9 * mm  # 页首被吞掉的上边距 + 2mm 余量
+        cur = widths.get(el.get("id"), 100)
+        pct = int((avail - fixed) / img_h * cur)
+        if min_pct <= pct < cur:
+            return el.get("id"), pct
+    return None
+
+
+def render_pdf(html: str, output: str, fit_figures: bool = True, log=print):
+    """出 PDF。fit_figures：插图因为差一点放不下被推到下一页时，等比缩小放回上一页，避免大块空白。"""
     from weasyprint import HTML
+    doc = HTML(string=html).render()
+    if fit_figures:
+        widths = {}
+        for _ in range(5):
+            try:
+                plan = plan_figure_fit(doc, widths)
+            except Exception as e:  # WeasyPrint 内部结构变化时，退回普通排版
+                log(f"[排版] 插图回填跳过（{type(e).__name__}）")
+                break
+            if not plan:
+                break
+            fid, pct = plan
+            widths[fid] = pct
+            html = re.sub(rf'(<div class="article-img" id="{re.escape(fid)}")(?: style="[^"]*")?',
+                          rf'\1 style="width: {pct}%; margin-left: auto; margin-right: auto;"', html, count=1)
+            log(f"[排版] {fid[4:]} 缩到 {pct}% 宽，放回上一页，免得留下大块空白")
+            doc = HTML(string=html).render()
     html_path = os.path.splitext(output)[0] + ".html"
     with open(html_path, "w", encoding="utf-8") as f:
         f.write(html)
     print(f"[OK] HTML 已生成: {html_path}")
-    HTML(string=html).write_pdf(output)
+    doc.write_pdf(output)
     print(f"[OK] PDF 已生成: {output} ({os.path.getsize(output) / 1024:.1f} KB)")
 
 
@@ -1151,7 +1321,7 @@ def main():
         cover_image=args.cover_image, cover_layout=args.cover_layout,
         cover_tone=args.cover_tone, trim=not args.no_trim, compress=not args.no_compress,
     )
-    render_pdf(html, args.output)
+    render_pdf(html, args.output, fit_figures=not args.no_fit)
 
 
 if __name__ == "__main__":
