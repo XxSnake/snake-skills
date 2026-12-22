@@ -10,6 +10,7 @@ import sys
 import os
 import re
 import argparse
+import logging
 import markdown
 
 # ── CSS 样式 ──
@@ -184,6 +185,12 @@ hr {
     margin: 4mm 0;
 }
 
+/* 图片：超出版心时等比缩小，不裁切 */
+img {
+    max-width: 100%;
+    max-height: 210mm;
+}
+
 /* 列表 */
 ul, ol {
     margin: 2mm 0;
@@ -278,7 +285,14 @@ def main():
 
     # 转 PDF
     from weasyprint import HTML
-    HTML(string=html).write_pdf(args.output)
+    # WeasyPrint 找不到图片时默认不出声，这里把错误打印出来
+    handler = logging.StreamHandler()
+    handler.setLevel(logging.ERROR)
+    handler.setFormatter(logging.Formatter("[警告] %(message)s"))
+    logging.getLogger("weasyprint").addHandler(handler)
+    # 图片按 Markdown 文件所在目录找，不受运行目录影响
+    base_url = os.path.dirname(os.path.abspath(args.input))
+    HTML(string=html, base_url=base_url).write_pdf(args.output)
     size_kb = os.path.getsize(args.output) / 1024
     print(f"[OK] PDF 已生成: {args.output} ({size_kb:.1f} KB)")
 
