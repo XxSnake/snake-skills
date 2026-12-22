@@ -27,6 +27,7 @@ snake-skills/
 | Skill | 说明 |
 |---|---|
 | [snake-digest](claude/snake-digest/) | 一口气搞懂一件事：把陌生概念/行业/技术写成叙事驱动的科普长文，最终导出排版精美的 PDF。灵感来自"小Lin说"。 |
+| [hv-analysis](claude/hv-analysis/) | 横纵分析法深度研究：纵轴讲历程，横轴比同类，交叉得出判断，导出 PDF 研究报告。原作者数字生命卡兹克（[khazix-skills](https://github.com/KKKKhazix/khazix-skills)，MIT），本仓库为修改版。 |
 
 ## 安装到本地
 
