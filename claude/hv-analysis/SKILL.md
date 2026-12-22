@@ -188,6 +188,7 @@ description: |
 - 表格使用标准Markdown表格语法
 - 引用使用 `>` 语法
 - 加粗使用 `**文本**`
+- 图片使用 `![说明](images/图.png)`，相对路径从Markdown文件所在目录算起。运行时出现“[警告] Failed to load image”说明图片没进PDF，改好路径重新生成
 
 ### 末尾内容
 
